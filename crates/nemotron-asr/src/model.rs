@@ -108,11 +108,11 @@ pub struct Trace {
 
 /// Nemotron-Labs-Unified-ASR, loaded from a converted model directory.
 pub struct Model {
-    config: ModelConfig,
-    frontend: Frontend,
-    encoder: Encoder,
-    prompt: Prompt,
-    decoder: Decoder,
+    pub(crate) config: ModelConfig,
+    pub(crate) frontend: Frontend,
+    pub(crate) encoder: Encoder,
+    pub(crate) prompt: Prompt,
+    pub(crate) decoder: Decoder,
     device: Device,
     max_segment_seconds: f32,
 }
@@ -219,7 +219,7 @@ impl Model {
         })
     }
 
-    fn timed(&self, decoded: &[(u32, usize)], offset: f32) -> Vec<TimedToken> {
+    pub(crate) fn timed(&self, decoded: &[(u32, usize)], offset: f32) -> Vec<TimedToken> {
         let per_frame = self.seconds_per_frame();
         decoded
             .iter()
@@ -244,7 +244,7 @@ impl Model {
         }
     }
 
-    fn features_tensor(&self, features: &Features) -> Result<Tensor> {
+    pub(crate) fn features_tensor(&self, features: &Features) -> Result<Tensor> {
         Ok(Tensor::from_slice(
             &features.data,
             (1, features.n_mels, features.frames),

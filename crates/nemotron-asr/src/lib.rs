@@ -2,7 +2,7 @@
 //!
 //! The model is a `FastConformer` encoder with a language-ID prompt and an RNN-T decoder.
 //! [`convert::convert_nemo`] turns NVIDIA's `.nemo` checkpoint into a model directory once,
-//! and [`Model`] loads it and transcribes 16 kHz mono audio.
+//! and [`Model`] loads it and transcribes 16 kHz mono audio, whole or as a [`Stream`].
 //!
 //! [Nemotron-Labs-Unified-ASR-0.6b]: https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b
 
@@ -15,7 +15,9 @@ pub mod error;
 pub mod features;
 pub mod model;
 pub mod nn;
+pub mod stream;
 
 pub use config::ModelConfig;
 pub use error::{Error, Result};
 pub use model::{Model, Segment, TimedToken, Trace, Transcript};
+pub use stream::{Stream, StreamConfig};

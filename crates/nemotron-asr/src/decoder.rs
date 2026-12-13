@@ -79,6 +79,16 @@ struct State {
     c: Vec<Tensor>,
 }
 
+/// Where greedy decoding stands after the tokens emitted so far: the prediction network's
+/// state and its projected output for the last token. Carrying it from one chunk to the next
+/// continues decoding as if the chunks were one utterance, like `NeMo`'s label-looping
+/// decoder's `prev_batched_state`.
+#[derive(Clone)]
+pub struct DecoderState {
+    lstm: State,
+    prediction: Tensor,
+}
+
 /// The RNN-T prediction and joint networks, with greedy decoding.
 pub struct Decoder {
     config: DecoderConfig,
@@ -178,26 +188,55 @@ impl Decoder {
     /// # Errors
     /// On a shape or device error.
     pub fn greedy(&self, encoded: &Tensor) -> Result<Vec<(u32, usize)>> {
-        let device = encoded.device();
+        let mut state = self.start(encoded.device())?;
+        self.greedy_from(encoded, &mut state)
+    }
+
+    /// The state before the first token: the start symbol is blank, whose (padding)
+    /// embedding is all zeros.
+    ///
+    /// # Errors
+    /// On a device error.
+    pub fn start(&self, device: &candle_core::Device) -> Result<DecoderState> {
+        let start = Tensor::zeros((1, self.config.pred_hidden), DType::F32, device)?;
+        let (g, lstm) = self.step(&start, None)?;
+        Ok(DecoderState {
+            prediction: self.joint_prediction.forward(&g)?,
+            lstm,
+        })
+    }
+
+    /// Like [`Decoder::greedy`], continuing from `state` and leaving it after the last
+    /// token. Frames are numbered from the first of `encoded`.
+    ///
+    /// # Errors
+    /// On a shape or device error.
+    pub fn greedy_from(
+        &self,
+        encoded: &Tensor,
+        state: &mut DecoderState,
+    ) -> Result<Vec<(u32, usize)>> {
+        let mut tokens = Vec::new();
+        if encoded.dim(1)? == 0 {
+            return Ok(tokens);
+        }
         let blank = self.config.blank();
         let frames = self.joint_encoder.forward(&encoded.squeeze(0)?)?;
-        // The start symbol is blank, whose (padding) embedding is all zeros.
-        let start = Tensor::zeros((1, self.config.pred_hidden), DType::F32, device);
-        let (mut g, mut state) = self.step(&start?, None)?;
-        let mut prediction = self.joint_prediction.forward(&g)?;
-        let mut tokens = Vec::new();
         for t in 0..frames.dim(0)? {
             let frame = frames.narrow(0, t, 1)?;
             for _ in 0..self.config.max_symbols_per_step {
-                let logits = self.joint_out.forward(&(&frame + &prediction)?.relu()?)?;
+                let logits = self
+                    .joint_out
+                    .forward(&(&frame + &state.prediction)?.relu()?)?;
                 let token = logits.argmax(D::Minus1)?.squeeze(0)?.to_scalar::<u32>()?;
                 if token as usize == blank {
                     break;
                 }
                 tokens.push((token, t));
                 let embedded = self.embedding.narrow(0, token as usize, 1)?;
-                (g, state) = self.step(&embedded, Some(&state))?;
-                prediction = self.joint_prediction.forward(&g)?;
+                let (g, lstm) = self.step(&embedded, Some(&state.lstm))?;
+                state.prediction = self.joint_prediction.forward(&g)?;
+                state.lstm = lstm;
             }
         }
         Ok(tokens)

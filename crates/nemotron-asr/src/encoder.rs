@@ -1,12 +1,13 @@
 //! The `FastConformer` encoder: `dw_striding` convolutional subsampling, then Conformer layers
-//! with Transformer-XL style relative positional attention (`NeMo`'s `ConformerEncoder` with
-//! full context, the model's offline mode).
+//! with Transformer-XL style relative positional attention (`NeMo`'s `ConformerEncoder`), with
+//! full context (offline) or chunked attention (`chunked_limited_with_rc`, for streaming).
 
 use candle_core::{D, DType, Device, Tensor};
 
 use crate::config::EncoderConfig;
 use crate::error::{Error, Result};
 use crate::nn::{DepthwiseConv1d, LayerNorm, Linear, Weights, glu};
+use crate::stream::StreamConfig;
 
 /// The encoder's output for one utterance, and what came before it, for verification.
 pub struct EncoderTrace {
@@ -53,7 +54,22 @@ impl Encoder {
     /// # Errors
     /// On a shape or device error.
     pub fn forward(&self, features: &Tensor, valid: usize) -> Result<Tensor> {
-        self.run(features, valid, None)
+        self.run(features, valid, None, None)
+    }
+
+    /// Like [`Encoder::forward`], with the chunked attention the model was trained with for
+    /// streaming: the frames are grouped in chunks of `context.chunk` from the first, and each
+    /// frame sees its chunk, `context.left` frames before it and `context.right` after it.
+    ///
+    /// # Errors
+    /// On a shape or device error.
+    pub fn forward_chunked(
+        &self,
+        features: &Tensor,
+        valid: usize,
+        context: StreamConfig,
+    ) -> Result<Tensor> {
+        self.run(features, valid, Some(context), None)
     }
 
     /// Like [`Encoder::forward`], also returning every intermediate result.
@@ -65,7 +81,7 @@ impl Encoder {
             subsampled: Tensor::zeros(0, DType::F32, &self.device)?,
             layers: Vec::with_capacity(self.layers.len()),
         };
-        let out = self.run(features, valid, Some(&mut trace))?;
+        let out = self.run(features, valid, None, Some(&mut trace))?;
         Ok((out, trace))
     }
 
@@ -73,6 +89,7 @@ impl Encoder {
         &self,
         features: &Tensor,
         valid: usize,
+        context: Option<StreamConfig>,
         mut trace: Option<&mut EncoderTrace>,
     ) -> Result<Tensor> {
         let mut x = self.subsampling.forward(features, valid)?;
@@ -86,8 +103,11 @@ impl Encoder {
             x = (x * scale)?;
         }
         let pos_emb = relative_positions(frames, self.config.d_model, &self.device)?;
+        let mask = context
+            .map(|c| chunked_mask(frames, c, &self.device))
+            .transpose()?;
         for layer in &self.layers {
-            x = layer.forward(&x, &pos_emb)?;
+            x = layer.forward(&x, &pos_emb, mask.as_ref())?;
             if let Some(t) = trace.as_deref_mut() {
                 t.layers.push(x.clone());
             }
@@ -250,6 +270,24 @@ impl Subsampling {
     }
 }
 
+/// `NeMo`'s `chunked_limited_with_rc` attention mask over `frames` frames, as an additive
+/// `[1, 1, frames, frames]` bias: frame `i` in chunk `k = i / chunk` sees the frames from
+/// `k * chunk - left` to `k * chunk + chunk - 1 + right`; the others get `-inf`, so their
+/// attention weight is exactly zero, as after `NeMo`'s `masked_fill`.
+fn chunked_mask(frames: usize, context: StreamConfig, device: &Device) -> Result<Tensor> {
+    let chunk = context.chunk.max(1);
+    let mut mask = vec![f32::NEG_INFINITY; frames * frames];
+    for (i, row) in mask.chunks_exact_mut(frames).enumerate() {
+        let start = i / chunk * chunk;
+        let first = start.saturating_sub(context.left);
+        let last = (start + chunk - 1 + context.right).min(frames - 1);
+        if let Some(visible) = row.get_mut(first..=last) {
+            visible.fill(0.0);
+        }
+    }
+    Ok(Tensor::from_vec(mask, (1, 1, frames, frames), device)?)
+}
+
 /// Sinusoidal encodings of the relative positions `frames - 1` down to `-(frames - 1)`:
 /// `[1, 2 * frames - 1, d_model]`, computed in `f32` like `NeMo`'s `RelPositionalEncoding`.
 fn relative_positions(frames: usize, d_model: usize, device: &Device) -> Result<Tensor> {
@@ -321,12 +359,12 @@ impl ConformerLayer {
         })
     }
 
-    fn forward(&self, x: &Tensor, pos_emb: &Tensor) -> Result<Tensor> {
+    fn forward(&self, x: &Tensor, pos_emb: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
         let x = (x + (self.ff1.forward(&self.norm_ff1.forward(x)?)? * 0.5)?)?;
         let x = (&x
             + self
                 .attention
-                .forward(&self.norm_att.forward(&x)?, pos_emb)?)?;
+                .forward(&self.norm_att.forward(&x)?, pos_emb, mask)?)?;
         let x = (&x + self.conv.forward(&self.norm_conv.forward(&x)?)?)?;
         let x = (&x + (self.ff2.forward(&self.norm_ff2.forward(&x)?)? * 0.5)?)?;
         self.norm_out.forward(&x)
@@ -396,7 +434,8 @@ impl RelPositionAttention {
             .contiguous()?)
     }
 
-    fn forward(&self, x: &Tensor, pos_emb: &Tensor) -> Result<Tensor> {
+    /// `mask` is an additive `[1, 1, time, time]` bias on the scores, if any.
+    fn forward(&self, x: &Tensor, pos_emb: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
         let (batch, time, width) = x.dims3()?;
         let query = self.split_heads(&self.q.forward(x)?)?;
         let key = self.split_heads(&self.k.forward(x)?)?;
@@ -407,7 +446,10 @@ impl RelPositionAttention {
         let by_position = rel_shift(&query.broadcast_add(&self.bias_v)?.matmul(&positions.t()?)?)?
             .narrow(D::Minus1, 0, time)?;
         #[allow(clippy::cast_precision_loss)]
-        let scores = ((by_content + by_position)? / (self.head_dim as f64).sqrt())?;
+        let mut scores = ((by_content + by_position)? / (self.head_dim as f64).sqrt())?;
+        if let Some(mask) = mask {
+            scores = scores.broadcast_add(mask)?;
+        }
         let attention = candle_nn::ops::softmax_last_dim(&scores)?;
         let context = attention
             .matmul(&value)?

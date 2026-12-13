@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device};
 use clap::{Parser, Subcommand, ValueEnum};
-use nemotron_asr::Model;
+use nemotron_asr::{Model, StreamConfig};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -45,6 +45,10 @@ enum Command {
         /// Longest audio encoded in one pass, in seconds; longer audio is split at quiet points.
         #[arg(long, default_value_t = nemotron_asr::model::DEFAULT_MAX_SEGMENT_SECONDS)]
         max_segment: f32,
+        /// Transcribe as a live stream would, with this latency: `minimal` (0.16 s), `low`,
+        /// `medium`, `high` (2.08 s), or `LEFT,CHUNK,RIGHT` context in seconds.
+        #[arg(long)]
+        stream: Option<StreamConfig>,
         /// The audio files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -85,6 +89,7 @@ fn main() -> Result<()> {
             dtype,
             cpu,
             max_segment,
+            stream,
             files,
         } => {
             let device = if cpu {
@@ -103,9 +108,11 @@ fn main() -> Result<()> {
                     nemotron_asr::audio::decode(bytes, extension, model.config().sample_rate)
                         .with_context(|| format!("decoding {}", file.display()))?;
                 let start = Instant::now();
-                let transcript = model
-                    .transcribe(&samples, &language)
-                    .with_context(|| format!("transcribing {}", file.display()))?;
+                let transcript = match stream {
+                    Some(config) => model.transcribe_streaming(&samples, config, &language),
+                    None => model.transcribe(&samples, &language),
+                }
+                .with_context(|| format!("transcribing {}", file.display()))?;
                 tracing::info!(file = %file.display(), elapsed = ?start.elapsed(), "transcribed");
                 println!("{}", transcript.text);
             }
