@@ -2,7 +2,8 @@
 //!
 //! [`decode`] reads what clients upload: WAV, FLAC, MP3, AAC and ALAC (also in MP4/M4A),
 //! Vorbis, and Opus (through libopus), in RIFF, MP4, Ogg, Matroska/WebM, CAF or AIFF.
-//! [`pcm_s16le`] takes the raw PCM that Wyoming clients stream.
+//! [`pcm_s16le`] takes the raw PCM that Wyoming clients send; [`StreamResampler`], [`mulaw`]
+//! and [`alaw`] serve audio that arrives as it is spoken.
 
 use std::io::Cursor;
 use std::sync::OnceLock;
@@ -119,13 +120,7 @@ pub fn pcm_s16le(bytes: &[u8], channels: usize, rate: u32, sample_rate: u32) -> 
     if channels == 0 || rate == 0 {
         return Err(Error::Audio(format!("{channels} channels at {rate} Hz")));
     }
-    let samples: Vec<f32> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| f32::from(i16::from_le_bytes(pair)) / 32768.0)
-        .collect();
-    resample(&mono(&samples, channels), rate, sample_rate)
+    resample(&s16le_mono(bytes, channels), rate, sample_rate)
 }
 
 /// Averages interleaved channels.
@@ -159,4 +154,175 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
         .process_all(&input, samples.len(), None)
         .map_err(|e| resample_error(&e))?;
     Ok(output.take_data())
+}
+
+/// Resamples mono audio that arrives in pieces, like [`resample`] does a whole clip: the
+/// resampler's startup delay is dropped, and [`StreamResampler::flush`] pads the end with
+/// silence and cuts the output to the input's duration.
+pub struct StreamResampler {
+    resampler: Option<Fft<f32>>,
+    ratio: f64,
+    input: Vec<f32>,
+    received: usize,
+    emitted: usize,
+    delay: usize,
+    from: u32,
+    to: u32,
+}
+
+impl StreamResampler {
+    /// A resampler from `from` Hz to `to` Hz; it passes samples through if they match.
+    ///
+    /// # Errors
+    /// If a rate is zero or the resampler can't be built for these rates.
+    pub fn new(from: u32, to: u32) -> Result<Self> {
+        if from == 0 || to == 0 {
+            return Err(Error::Audio(format!("resampling {from} Hz to {to} Hz")));
+        }
+        let resampler = if from == to {
+            None
+        } else {
+            Some(
+                Fft::<f32>::new(from as usize, to as usize, 1024, 1, FixedSync::Input)
+                    .map_err(|e| Error::Audio(format!("resampling {from} Hz to {to} Hz: {e}")))?,
+            )
+        };
+        let delay = resampler.as_ref().map_or(0, Resampler::output_delay);
+        Ok(Self {
+            resampler,
+            ratio: f64::from(to) / f64::from(from),
+            input: Vec::new(),
+            received: 0,
+            emitted: 0,
+            delay,
+            from,
+            to,
+        })
+    }
+
+    /// Takes the next samples; returns the output they complete.
+    ///
+    /// # Errors
+    /// If resampling fails.
+    pub fn push(&mut self, samples: &[f32]) -> Result<Vec<f32>> {
+        self.received += samples.len();
+        if self.resampler.is_none() {
+            self.emitted += samples.len();
+            return Ok(samples.to_vec());
+        }
+        self.input.extend_from_slice(samples);
+        self.drain(false)
+    }
+
+    /// Resamples what's left, padded with silence; the output then has the input's duration.
+    ///
+    /// # Errors
+    /// If resampling fails.
+    pub fn flush(&mut self) -> Result<Vec<f32>> {
+        if self.resampler.is_none() {
+            return Ok(Vec::new());
+        }
+        self.drain(true)
+    }
+
+    /// Output samples for all input so far, rounded.
+    fn expected(&self) -> usize {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let expected = (self.received as f64 * self.ratio).round() as usize;
+        expected
+    }
+
+    fn drain(&mut self, flush: bool) -> Result<Vec<f32>> {
+        let (from, to) = (self.from, self.to);
+        let error = |e: &dyn std::fmt::Display| {
+            Error::Audio(format!("resampling {from} Hz to {to} Hz: {e}"))
+        };
+        let wanted = self.expected();
+        let Some(resampler) = self.resampler.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        loop {
+            let needed = resampler.input_frames_next();
+            let have = self.input.len();
+            if have < needed && (!flush || self.emitted >= wanted) {
+                break;
+            }
+            let mut chunk: Vec<f32> = self.input.drain(..needed.min(have)).collect();
+            chunk.resize(needed, 0.0);
+            let buffer = InterleavedOwned::new_from(chunk, 1, needed).map_err(|e| error(&e))?;
+            let mut produced = resampler
+                .process(&buffer, None)
+                .map_err(|e| error(&e))?
+                .take_data();
+            let skip = self.delay.min(produced.len());
+            self.delay -= skip;
+            produced.drain(..skip);
+            if flush {
+                produced.truncate(wanted.saturating_sub(self.emitted));
+            }
+            self.emitted += produced.len();
+            out.extend(produced);
+        }
+        Ok(out)
+    }
+}
+
+/// Decodes G.711 µ-law bytes into samples in [-1, 1].
+#[must_use]
+pub fn mulaw(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .iter()
+        .map(|&b| {
+            let b = !b;
+            let exponent = (b >> 4) & 0x07;
+            let magnitude = ((i32::from(b & 0x0f) << 3) + 0x84) << exponent;
+            let value = if b & 0x80 == 0 {
+                magnitude - 0x84
+            } else {
+                0x84 - magnitude
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let sample = value as f32 / 32768.0;
+            sample
+        })
+        .collect()
+}
+
+/// Decodes G.711 A-law bytes into samples in [-1, 1].
+#[must_use]
+pub fn alaw(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .iter()
+        .map(|&b| {
+            let b = b ^ 0x55;
+            let exponent = (b >> 4) & 0x07;
+            let mantissa = i32::from(b & 0x0f);
+            let magnitude = if exponent == 0 {
+                (mantissa << 4) + 8
+            } else {
+                ((mantissa << 4) + 0x108) << (exponent - 1)
+            };
+            let value = if b & 0x80 == 0 { -magnitude } else { magnitude };
+            #[allow(clippy::cast_precision_loss)]
+            let sample = value as f32 / 32768.0;
+            sample
+        })
+        .collect()
+}
+
+/// Converts little-endian 16-bit PCM into samples in [-1, 1], averaging `channels`.
+#[must_use]
+pub fn s16le_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+    let samples: Vec<f32> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| f32::from(i16::from_le_bytes(pair)) / 32768.0)
+        .collect();
+    mono(&samples, channels.max(1))
 }
