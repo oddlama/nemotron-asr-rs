@@ -1,0 +1,53 @@
+[workspace]
+members = ["crates/nemotron-asr", "crates/nemotron-asr-cli"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/oddlama/nemotron-asr-rs"
+rust-version = "1.95"
+
+[workspace.dependencies]
+nemotron-asr = { path = "crates/nemotron-asr" }
+anyhow = "1.0.105"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+clap = { version = "4.6.10", features = ["derive"] }
+half = "2.5"
+hound = "3.5.1"
+realfft = "3.5.1"
+safetensors = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde-saphyr = "3.1.0"
+serde_json = "1.0"
+tar = "0.4.46"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

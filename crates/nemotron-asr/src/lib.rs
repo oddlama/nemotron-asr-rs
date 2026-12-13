@@ -1,0 +1,20 @@
+//! Inference for NVIDIA's [Nemotron-Labs-Unified-ASR-0.6b] speech recognition model in candle.
+//!
+//! The model is a `FastConformer` encoder with a language-ID prompt and an RNN-T decoder.
+//! [`convert::convert_nemo`] turns NVIDIA's `.nemo` checkpoint into a model directory once,
+//! and [`Model`] loads it and transcribes 16 kHz mono audio.
+//!
+//! [Nemotron-Labs-Unified-ASR-0.6b]: https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b
+
+pub mod config;
+pub mod convert;
+pub mod decoder;
+pub mod encoder;
+pub mod error;
+pub mod features;
+pub mod model;
+pub mod nn;
+
+pub use config::ModelConfig;
+pub use error::{Error, Result};
+pub use model::{Model, Trace, Transcript};

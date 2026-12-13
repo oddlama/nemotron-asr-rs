@@ -1,0 +1,28 @@
+[package]
+name = "nemotron-asr-cli"
+description = "Command line for nemotron-asr: convert the .nemo checkpoint and transcribe audio"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nemotron-asr"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["nemotron-asr/cuda"]
+
+[dependencies]
+nemotron-asr.workspace = true
+anyhow.workspace = true
+candle-core.workspace = true
+clap.workspace = true
+hound.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
