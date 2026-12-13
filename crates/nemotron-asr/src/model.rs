@@ -152,6 +152,33 @@ impl Model {
         })
     }
 
+    /// Runs the largest computations once: the longest segment [`Model::segments`] makes
+    /// (the maximum, plus a remainder under half a second it absorbs) and a full window of
+    /// each streaming context. The device then holds the memory they need (see
+    /// [`cuda::retain_memory`](crate::cuda)) and has loaded every kernel, so the first
+    /// request is as fast as any.
+    ///
+    /// # Errors
+    /// On a device error, such as running out of memory.
+    pub fn warm_up(&self, streams: &[crate::StreamConfig]) -> Result<()> {
+        let rate = self.config.sample_rate;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let longest = ((self.max_segment_seconds + 0.5) * rate as f32) as usize;
+        let silence = vec![0.0; longest];
+        self.transcribe_segment(&silence, 0..longest, "auto")?;
+        let frame_samples =
+            self.config.frontend.hop_length * self.config.encoder.subsampling_factor;
+        for &config in streams {
+            let window = (config.left + config.chunk + config.right) * frame_samples;
+            self.transcribe_streaming(silence.get(..window).unwrap_or_default(), config, "auto")?;
+        }
+        Ok(())
+    }
+
     /// The model's configuration.
     #[must_use]
     pub fn config(&self) -> &ModelConfig {

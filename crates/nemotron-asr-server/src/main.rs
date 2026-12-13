@@ -80,10 +80,11 @@ async fn main() -> Result<()> {
         Precision::F32 => DType::F32,
     };
     let model_dir = args.model.clone();
-    let max_segment = args.max_segment;
+    let (max_segment, stream) = (args.max_segment, args.stream_latency);
     let model = tokio::task::spawn_blocking(move || -> Result<Model> {
         let mut model = Model::load(&model_dir, &device, dtype)?;
         model.set_max_segment_seconds(max_segment);
+        prepare_device(&model, &device, stream)?;
         Ok(model)
     })
     .await?
@@ -129,6 +130,40 @@ async fn main() -> Result<()> {
         }
         None => http.await.context("serving HTTP")?,
     }
+    Ok(())
+}
+
+/// On a CUDA device: makes the memory pool keep its memory, then runs the largest computations
+/// once, so requests never allocate from the driver and the first one is as fast as any.
+#[cfg(feature = "cuda")]
+fn prepare_device(model: &Model, device: &Device, stream: StreamConfig) -> Result<()> {
+    if !device.is_cuda() {
+        return Ok(());
+    }
+    if !nemotron_asr::cuda::retain_memory(device).context("configuring the memory pool")? {
+        tracing::warn!("the device has no memory pool; memory is allocated per request");
+    }
+    let started = std::time::Instant::now();
+    let mut streams: Vec<StreamConfig> = StreamConfig::PRESETS.iter().map(|(_, c)| *c).collect();
+    if !streams.contains(&stream) {
+        streams.push(stream);
+    }
+    model.warm_up(&streams).context("warming up")?;
+    if let Some(usage) = nemotron_asr::cuda::pool_usage(device)? {
+        tracing::info!(
+            reserved_mib = usage.reserved >> 20,
+            peak_mib = usage.used_high >> 20,
+            elapsed = ?started.elapsed(),
+            "reserved GPU memory"
+        );
+    }
+    Ok(())
+}
+
+/// Without CUDA there's nothing to prepare.
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::unnecessary_wraps)]
+fn prepare_device(_model: &Model, _device: &Device, _stream: StreamConfig) -> Result<()> {
     Ok(())
 }
 

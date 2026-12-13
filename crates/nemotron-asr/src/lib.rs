@@ -9,6 +9,8 @@
 pub mod audio;
 pub mod config;
 pub mod convert;
+#[cfg(feature = "cuda")]
+pub mod cuda;
 pub mod decoder;
 pub mod encoder;
 pub mod error;

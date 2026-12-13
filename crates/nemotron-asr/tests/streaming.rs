@@ -166,3 +166,15 @@ fn streaming_matches_nemo_in_f32() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn warm_up_runs_every_shape() -> Result<()> {
+    let Some(model_dir) = std::env::var_os("NEMOTRON_ASR_MODEL_F32").map(PathBuf::from) else {
+        eprintln!("NEMOTRON_ASR_MODEL_F32 unset; skipping");
+        return Ok(());
+    };
+    let mut model = Model::load(&model_dir, &Device::Cpu, DType::F32)?;
+    model.set_max_segment_seconds(3.0);
+    let presets: Vec<StreamConfig> = StreamConfig::PRESETS.iter().map(|(_, c)| *c).collect();
+    model.warm_up(&presets)?;
+    Ok(())
+}
