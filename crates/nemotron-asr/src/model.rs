@@ -178,23 +178,49 @@ impl Model {
     /// # Errors
     /// If the language is unknown, the audio too short, or a device error occurs.
     pub fn transcribe(&self, samples: &[f32], language: &str) -> Result<Transcript> {
-        let prompt = self.config.prompt_index(language)?;
-        let sample_rate = self.config.sample_rate;
-        #[allow(clippy::cast_precision_loss)]
-        let duration = samples.len() as f32 / sample_rate as f32;
         let mut tokens = Vec::new();
-        for range in split_at_quiet_points(samples, sample_rate, self.max_segment_seconds) {
-            #[allow(clippy::cast_precision_loss)]
-            let offset = range.start as f32 / sample_rate as f32;
-            let segment = samples.get(range).unwrap_or_default();
-            let features = self.frontend.compute(segment)?;
-            let encoded = self
-                .encoder
-                .forward(&self.features_tensor(&features)?, features.valid)?;
-            let prompted = self.prompt.forward(&encoded, prompt)?;
-            tokens.extend(self.timed(&self.decoder.greedy(&prompted)?, offset));
+        for range in self.segments(samples) {
+            tokens.extend(self.transcribe_segment(samples, range, language)?);
         }
-        Ok(self.assemble(tokens, duration))
+        Ok(self.assemble(tokens, self.duration(samples)))
+    }
+
+    /// The pieces [`Model::transcribe`] encodes one at a time: all of `samples`, or pieces of
+    /// at most [`Model::set_max_segment_seconds`] cut at quiet points.
+    #[must_use]
+    pub fn segments(&self, samples: &[f32]) -> Vec<Range<usize>> {
+        split_at_quiet_points(samples, self.config.sample_rate, self.max_segment_seconds)
+    }
+
+    /// Transcribes `range` of `samples` (one of [`Model::segments`]) in one pass; the
+    /// tokens' times count from the start of `samples`.
+    ///
+    /// # Errors
+    /// Like [`Model::transcribe`].
+    pub fn transcribe_segment(
+        &self,
+        samples: &[f32],
+        range: Range<usize>,
+        language: &str,
+    ) -> Result<Vec<TimedToken>> {
+        let prompt = self.config.prompt_index(language)?;
+        #[allow(clippy::cast_precision_loss)]
+        let offset = range.start as f32 / self.config.sample_rate as f32;
+        let segment = samples.get(range).unwrap_or_default();
+        let features = self.frontend.compute(segment)?;
+        let encoded = self
+            .encoder
+            .forward(&self.features_tensor(&features)?, features.valid)?;
+        let prompted = self.prompt.forward(&encoded, prompt)?;
+        Ok(self.timed(&self.decoder.greedy(&prompted)?, offset))
+    }
+
+    /// Seconds of `samples`.
+    #[must_use]
+    pub fn duration(&self, samples: &[f32]) -> f32 {
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = samples.len() as f32 / self.config.sample_rate as f32;
+        seconds
     }
 
     /// Transcribes `samples` in a single pass, keeping every intermediate result.
@@ -235,7 +261,9 @@ impl Model {
             .collect()
     }
 
-    fn assemble(&self, tokens: Vec<TimedToken>, duration: f32) -> Transcript {
+    /// Joins tokens into the transcript of `duration` seconds of audio.
+    #[must_use]
+    pub fn assemble(&self, tokens: Vec<TimedToken>, duration: f32) -> Transcript {
         let ids: Vec<u32> = tokens.iter().map(|t| t.id).collect();
         Transcript {
             text: self.decoder.detokenize(&ids),

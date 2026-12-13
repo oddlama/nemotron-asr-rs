@@ -1,9 +1,11 @@
-//! `OpenAI`'s speech-to-text API: `POST /v1/audio/transcriptions` and `GET /v1/models`.
+//! `OpenAI`'s speech-to-text API: `POST /v1/audio/transcriptions` (also as server-sent events
+//! with `stream=true`), `GET /v1/realtime` (see [`crate::realtime`]) and `GET /v1/models`.
 
 use std::fmt::Write as _;
 
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{StatusCode, header};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -22,6 +24,7 @@ pub fn router(engine: Engine, max_upload_bytes: usize) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/v1/models", get(models))
         .route("/v1/audio/transcriptions", post(transcriptions))
+        .route("/v1/realtime", get(crate::realtime::upgrade))
         .layer(DefaultBodyLimit::max(max_upload_bytes))
         .with_state(engine)
 }
@@ -63,7 +66,7 @@ impl IntoResponse for ApiError {
 async fn models(State(engine): State<Engine>) -> Json<Value> {
     Json(json!({
         "object": "list",
-        "data": [{ "id": engine.model_id, "object": "model", "created": 0, "owned_by": "nvidia" }],
+        "data": [{ "id": engine.settings().model_id, "object": "model", "created": 0, "owned_by": "nvidia" }],
     }))
 }
 
@@ -85,6 +88,7 @@ struct Request {
     language: Option<String>,
     format: Format,
     words: bool,
+    stream: bool,
 }
 
 async fn parse(mut multipart: Multipart) -> Result<Request, ApiError> {
@@ -95,6 +99,7 @@ async fn parse(mut multipart: Multipart) -> Result<Request, ApiError> {
         language: None,
         format: Format::Json,
         words: false,
+        stream: false,
     };
     let mut has_file = false;
     while let Some(field) = multipart
@@ -138,12 +143,7 @@ async fn parse(mut multipart: Multipart) -> Result<Request, ApiError> {
             "timestamp_granularities[]" | "timestamp_granularities" => {
                 request.words |= value == "word";
             }
-            "stream" if value == "true" => {
-                return Err(ApiError::invalid(
-                    "stream",
-                    "streaming transcriptions aren't supported",
-                ));
-            }
+            "stream" => request.stream = matches!(value.as_str(), "true" | "True" | "1"),
             // Accepted and ignored, like other non-Whisper backends: prompt, temperature, ...
             _ => {}
         }
@@ -160,18 +160,18 @@ async fn transcriptions(
 ) -> Result<Response, ApiError> {
     let request = parse(multipart).await?;
     if let Some(model) = &request.model
-        && model != &engine.model_id
+        && model != &engine.settings().model_id
     {
         tracing::debug!(
             requested = model,
-            served = engine.model_id,
+            served = engine.settings().model_id,
             "serving another model id"
         );
     }
     let language = request
         .language
         .clone()
-        .unwrap_or_else(|| engine.default_language.clone());
+        .unwrap_or_else(|| engine.settings().default_language.clone());
     if !engine.knows_language(&language) {
         return Err(ApiError::invalid(
             "language",
@@ -190,6 +190,9 @@ async fn transcriptions(
     .await
     .map_err(|e| server_error(&e))?
     .map_err(|e| ApiError::invalid("file", e.to_string()))?;
+    if request.stream {
+        return Ok(stream_events(engine, samples, language));
+    }
     let transcript = engine
         .transcribe(samples, language.clone())
         .await
@@ -203,6 +206,51 @@ async fn transcriptions(
         request.words,
         &language,
     ))
+}
+
+/// `stream=true`: a `transcript.text.delta` per transcribed segment as server-sent events,
+/// then `transcript.text.done` with the whole text.
+fn stream_events(engine: Engine, samples: Vec<f32>, language: String) -> Response {
+    let (events, received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let duration = engine.duration(&samples);
+    tokio::spawn(async move {
+        let mut text = String::new();
+        let done = engine
+            .transcribe_segments(samples, language, |tokens| {
+                let piece: String = tokens.iter().map(|t| t.text.as_str()).collect();
+                let delta = if text.is_empty() {
+                    piece.trim_start().to_owned()
+                } else {
+                    piece
+                };
+                if !delta.is_empty() {
+                    text.push_str(&delta);
+                    let _ = events.send(json!({ "type": "transcript.text.delta", "delta": delta }));
+                }
+            })
+            .await;
+        let last = match done {
+            Ok(_) => json!({
+                "type": "transcript.text.done",
+                "text": text.trim_end(),
+                "usage": { "type": "duration", "seconds": seconds(duration) },
+            }),
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "transcription failed");
+                json!({ "type": "error", "error": { "type": "server_error", "message": "transcription failed" } })
+            }
+        };
+        let _ = events.send(last);
+    });
+    let stream = futures_util::stream::unfold(received, |mut received| async move {
+        let event = received.recv().await?;
+        Some((Event::default().data(event.to_string()), received))
+    });
+    Sse::new(futures_util::StreamExt::map(
+        stream,
+        Ok::<_, std::convert::Infallible>,
+    ))
+    .into_response()
 }
 
 /// Seconds for JSON, rounded to milliseconds: `f32` times would show as `10.649999618530273`.

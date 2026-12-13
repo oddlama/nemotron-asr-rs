@@ -12,10 +12,12 @@ rust-version = "1.95"
 [workspace.dependencies]
 nemotron-asr = { path = "crates/nemotron-asr" }
 anyhow = "1.0.105"
-axum = { version = "0.8.9", features = ["multipart"] }
+axum = { version = "0.8.9", features = ["multipart", "ws"] }
+base64 = "0.23.1"
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 half = "2.5"
 realfft = "3.5.1"
 rubato = "5.1.1"

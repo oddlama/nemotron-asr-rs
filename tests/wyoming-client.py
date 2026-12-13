@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """A minimal Wyoming client, as Home Assistant drives a speech-to-text server:
-describe, then transcribe a 16-bit PCM WAV file.
+describe, then transcribe a 16-bit PCM WAV file, streaming if the server supports it.
 
     wyoming-client.py HOST PORT FILE.wav LANGUAGE
 
-prints the `info` event's first model and the transcript, as JSON.
+prints the `info` event's first model, the events in order, the texts of the
+`transcript-chunk`s and the transcript, as JSON.
 """
 import json
 import socket
@@ -45,6 +46,22 @@ with socket.create_connection((host, port)) as sock, sock.makefile("rb") as stre
         while chunk := wav.readframes(1024):
             send(sock, "audio-chunk", audio, chunk)
     send(sock, "audio-stop")
-    kind, transcript = receive(stream)
-    assert kind == "transcript", kind
-    print(json.dumps({"model": model["name"], "languages": model["languages"], "text": transcript["text"]}))
+    streaming = info["asr"][0].get("supports_transcript_streaming", False)
+    events, chunks, text = [], [], None
+    while True:
+        kind, data = receive(stream)
+        events.append(kind)
+        if kind == "transcript-chunk":
+            chunks.append(data["text"])
+        if kind == "transcript":
+            text = data["text"]
+        if kind == "transcript-stop" or (kind == "transcript" and not streaming):
+            break
+    print(json.dumps({
+        "model": model["name"],
+        "languages": model["languages"],
+        "streaming": streaming,
+        "events": events,
+        "chunks": chunks,
+        "text": text,
+    }))

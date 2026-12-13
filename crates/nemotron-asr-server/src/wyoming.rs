@@ -10,7 +10,9 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::engine::Engine;
+use nemotron_asr::audio::{StreamResampler, s16le_mono};
+
+use crate::engine::{Engine, FinalPass, LiveStream};
 use crate::languages;
 
 /// The protocol version this speaks, as the Wyoming reference library sends it.
@@ -21,8 +23,8 @@ const MAX_HEADER: usize = 64 * 1024;
 const MAX_DATA: usize = 1024 * 1024;
 /// Largest payload of one event.
 const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
-/// Most audio buffered for one transcription: about half an hour of 16 kHz 16-bit mono.
-const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+/// Longest audio of one transcription.
+const MAX_AUDIO_SECONDS: usize = 30 * 60;
 
 /// One Wyoming event.
 #[derive(Debug, Clone, PartialEq)]
@@ -120,9 +122,9 @@ fn info(engine: &Engine) -> Value {
             "attribution": { "name": "nemotron-asr-rs", "url": "https://github.com/oddlama/nemotron-asr-rs" },
             "installed": true,
             "version": env!("CARGO_PKG_VERSION"),
-            "supports_transcript_streaming": false,
+            "supports_transcript_streaming": true,
             "models": [{
-                "name": engine.model_id,
+                "name": engine.settings().model_id,
                 "description": "Multilingual speech recognition with punctuation (25 European languages)",
                 "attribution": attribution,
                 "installed": true,
@@ -167,12 +169,104 @@ pub async fn serve(listener: TcpListener, engine: Engine) -> Result<()> {
     }
 }
 
+/// One transcription between `audio-start` and `audio-stop`.
+struct Utterance {
+    channels: usize,
+    resampler: StreamResampler,
+    /// Everything received, at the model's rate, for the final pass.
+    audio: Vec<f32>,
+    /// The stream for partial transcripts; `None` if no stream was free or it failed.
+    live: Option<LiveStream>,
+    language: String,
+    /// The text of the last `transcript-chunk`.
+    sent: String,
+}
+
+impl Utterance {
+    fn start(engine: &Engine, format: &AudioFormat, language: String) -> Result<Self> {
+        if format.width != 2 {
+            bail!(
+                "{}-byte samples; only 16-bit PCM is supported",
+                format.width
+            );
+        }
+        let live = match engine.open_stream(engine.settings().stream, &language) {
+            Ok(live) => Some(live),
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "transcribing without streaming");
+                None
+            }
+        };
+        Ok(Self {
+            channels: format.channels,
+            resampler: StreamResampler::new(format.rate, engine.sample_rate())?,
+            audio: Vec::new(),
+            live,
+            language,
+            sent: String::new(),
+        })
+    }
+
+    fn take(&mut self, samples: &[f32], sample_rate: u32) -> Result<()> {
+        if self.audio.len() + samples.len() > MAX_AUDIO_SECONDS * sample_rate as usize {
+            bail!("more than {MAX_AUDIO_SECONDS} s of audio");
+        }
+        self.audio.extend_from_slice(samples);
+        if let Some(live) = self.live.as_mut() {
+            live.push(samples);
+        }
+        Ok(())
+    }
+
+    /// Decodes what's ready; the text so far if it grew.
+    async fn advance(&mut self) -> Option<String> {
+        let live = self.live.as_mut()?;
+        if let Err(e) = live.advance().await {
+            tracing::warn!(error = format!("{e:#}"), "streaming failed");
+            self.live = None;
+            return None;
+        }
+        let text = live.stream()?.text();
+        if text == self.sent {
+            return None;
+        }
+        self.sent.clone_from(&text);
+        Some(text)
+    }
+
+    /// The final transcript.
+    async fn finish(mut self, engine: &Engine) -> String {
+        if engine.settings().final_pass == FinalPass::Streaming
+            && let Some(live) = self.live.as_mut()
+        {
+            match live.finish().await {
+                Ok(_) => {
+                    return live
+                        .stream()
+                        .map(nemotron_asr::Stream::text)
+                        .unwrap_or_default();
+                }
+                Err(e) => tracing::warn!(error = format!("{e:#}"), "streaming failed"),
+            }
+        }
+        self.live = None;
+        match engine.transcribe(self.audio, self.language).await {
+            Ok(transcript) => transcript.text,
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "transcription failed");
+                String::new()
+            }
+        }
+    }
+}
+
 async fn handle(stream: TcpStream, engine: &Engine) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
-    let mut language = engine.default_language.clone();
-    let mut format: Option<AudioFormat> = None;
-    let mut audio = Vec::new();
+    let default_language = &engine.settings().default_language;
+    let mut language = default_language.clone();
+    let mut utterance: Option<Utterance> = None;
+    let rate = engine.sample_rate();
     while let Some(event) = read_event(&mut reader).await? {
         match event.kind.as_str() {
             "describe" => write_event(&mut write, "info", &info(engine)).await?,
@@ -193,45 +287,51 @@ async fn handle(stream: TcpStream, engine: &Engine) -> Result<()> {
                     }
                 }
             }
-            "audio-start" => {
-                audio.clear();
-                format = AudioFormat::from_data(&event.data);
-            }
-            "audio-chunk" => {
-                if format.is_none() {
-                    format = AudioFormat::from_data(&event.data);
-                }
-                if audio.len() + event.payload.len() > MAX_AUDIO_BYTES {
-                    bail!("more than {MAX_AUDIO_BYTES} bytes of audio");
-                }
-                audio.extend_from_slice(&event.payload);
-            }
-            "audio-stop" => {
-                let f = format.take().context("audio without a format")?;
-                if f.width != 2 {
-                    bail!("{}-byte samples; only 16-bit PCM is supported", f.width);
-                }
-                let samples = nemotron_asr::audio::pcm_s16le(
-                    &audio,
-                    f.channels,
-                    f.rate,
-                    engine.sample_rate(),
-                )?;
-                audio.clear();
-                let text = match engine.transcribe(samples, language.clone()).await {
-                    Ok(transcript) => transcript.text,
-                    Err(e) => {
-                        tracing::warn!(error = format!("{e:#}"), "transcription failed");
-                        String::new()
+            "audio-start" | "audio-chunk" => {
+                let current = match utterance.as_mut() {
+                    Some(current) if event.kind == "audio-chunk" => current,
+                    _ => {
+                        let format = AudioFormat::from_data(&event.data)
+                            .context("audio without rate, width and channels")?;
+                        let started = Utterance::start(engine, &format, language.clone())?;
+                        if started.live.is_some() {
+                            write_event(
+                                &mut write,
+                                "transcript-start",
+                                &json!({ "language": language }),
+                            )
+                            .await?;
+                        }
+                        utterance.insert(started)
                     }
                 };
+                if event.payload.is_empty() {
+                    continue;
+                }
+                let samples = current
+                    .resampler
+                    .push(&s16le_mono(&event.payload, current.channels))?;
+                current.take(&samples, rate)?;
+                if let Some(text) = current.advance().await {
+                    write_event(&mut write, "transcript-chunk", &json!({ "text": text })).await?;
+                }
+            }
+            "audio-stop" => {
+                let mut current = utterance.take().context("audio-stop without audio")?;
+                let rest = current.resampler.flush()?;
+                current.take(&rest, rate)?;
+                let streaming = current.live.is_some();
+                let text = current.finish(engine).await;
                 write_event(
                     &mut write,
                     "transcript",
                     &json!({ "text": text, "language": language }),
                 )
                 .await?;
-                language.clone_from(&engine.default_language);
+                if streaming {
+                    write_event(&mut write, "transcript-stop", &json!({})).await?;
+                }
+                language.clone_from(default_language);
             }
             _ => {}
         }

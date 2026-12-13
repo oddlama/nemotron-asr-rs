@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device};
 use clap::{Parser, ValueEnum};
-use nemotron_asr::Model;
-use nemotron_asr_server::engine::Engine;
+use nemotron_asr::{Model, StreamConfig};
+use nemotron_asr_server::engine::{Engine, FinalPass, Settings};
 use nemotron_asr_server::{openai, wyoming};
 
 #[derive(Parser)]
@@ -43,6 +43,16 @@ struct Args {
     /// Largest accepted upload, in MiB.
     #[arg(long, default_value_t = 256)]
     max_upload_mib: usize,
+    /// Streaming latency unless a client asks for another: `minimal` (0.16 s), `low` (0.56 s),
+    /// `medium` (1.12 s), `high` (2.08 s), or `LEFT,CHUNK,RIGHT` context in seconds.
+    #[arg(long, default_value = "low")]
+    stream_latency: StreamConfig,
+    /// Most streams (Wyoming transcriptions, Realtime items) at once.
+    #[arg(long, default_value_t = 16)]
+    max_streams: usize,
+    /// Where the final transcript of streamed audio comes from.
+    #[arg(long, value_enum, default_value_t = FinalPass::Offline)]
+    final_pass: FinalPass,
 }
 
 /// A floating point precision.
@@ -70,14 +80,34 @@ async fn main() -> Result<()> {
         Precision::F32 => DType::F32,
     };
     let model_dir = args.model.clone();
-    let mut model = tokio::task::spawn_blocking(move || Model::load(&model_dir, &device, dtype))
-        .await?
-        .with_context(|| format!("loading {}", args.model.display()))?;
-    model.set_max_segment_seconds(args.max_segment);
+    let max_segment = args.max_segment;
+    let model = tokio::task::spawn_blocking(move || -> Result<Model> {
+        let mut model = Model::load(&model_dir, &device, dtype)?;
+        model.set_max_segment_seconds(max_segment);
+        Ok(model)
+    })
+    .await?
+    .with_context(|| format!("loading {}", args.model.display()))?;
     if model.config().prompt_index(&args.language).is_err() {
         anyhow::bail!("the model has no prompt for --language {:?}", args.language);
     }
-    let engine = Engine::new(model, args.language, args.model_id);
+    tracing::info!(
+        latency = format!("{:.2} s", args.stream_latency.latency_seconds()),
+        context = %args.stream_latency,
+        max_streams = args.max_streams,
+        final_pass = ?args.final_pass,
+        "streaming"
+    );
+    let engine = Engine::new(
+        model,
+        Settings {
+            default_language: args.language,
+            model_id: args.model_id,
+            stream: args.stream_latency,
+            max_streams: args.max_streams,
+            final_pass: args.final_pass,
+        },
+    );
 
     let http = tokio::net::TcpListener::bind(args.listen)
         .await

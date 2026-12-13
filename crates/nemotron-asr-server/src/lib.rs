@@ -6,4 +6,5 @@
 pub mod engine;
 pub mod languages;
 pub mod openai;
+pub mod realtime;
 pub mod wyoming;
