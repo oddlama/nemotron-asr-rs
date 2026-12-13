@@ -17,4 +17,4 @@ pub mod nn;
 
 pub use config::ModelConfig;
 pub use error::{Error, Result};
-pub use model::{Model, Trace, Transcript};
+pub use model::{Model, Segment, TimedToken, Trace, Transcript};

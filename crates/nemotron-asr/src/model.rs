@@ -1,5 +1,6 @@
 //! The whole model: frontend, encoder, language prompt and decoder.
 
+use std::ops::Range;
 use std::path::Path;
 
 use candle_core::{DType, Device, Tensor};
@@ -12,16 +13,88 @@ use crate::error::Result;
 use crate::features::{Features, Frontend};
 use crate::nn::Weights;
 
+/// Longest audio encoded in one pass, in seconds, unless set with
+/// [`Model::set_max_segment_seconds`]. The encoder attends over a whole pass, so its memory
+/// grows with the square of the length; longer audio is split at quiet points.
+pub const DEFAULT_MAX_SEGMENT_SECONDS: f32 = 60.0;
+
 /// A transcription.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Transcript {
     /// The text, with punctuation and capitalization.
     pub text: String,
-    /// The token ids it was decoded from.
-    pub tokens: Vec<u32>,
+    /// The tokens it was decoded from, in order.
+    pub tokens: Vec<TimedToken>,
+    /// Length of the audio, in seconds.
+    pub duration: f32,
 }
 
-/// Every intermediate result of a transcription, to compare against `NeMo`.
+/// A decoded token and when the decoder emitted it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedToken {
+    /// The token id.
+    pub id: u32,
+    /// Its text: a `SentencePiece` piece, with a leading space where a word starts.
+    pub text: String,
+    /// Start of the encoder frame it was emitted at, in seconds from the start of the audio.
+    pub time: f32,
+}
+
+/// A stretch of the transcript, for subtitles or `verbose_json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    /// Start, in seconds.
+    pub start: f32,
+    /// End, in seconds.
+    pub end: f32,
+    /// The text.
+    pub text: String,
+}
+
+impl Transcript {
+    /// Splits the transcript into segments at sentence ends, and at word starts once a
+    /// segment is `max_seconds` long. A segment ends where the next one starts, the last one
+    /// at the end of the audio.
+    #[must_use]
+    pub fn segments(&self, max_seconds: f32) -> Vec<Segment> {
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut current: Option<Segment> = None;
+        for token in &self.tokens {
+            let starts_word = token.text.starts_with(' ');
+            let too_long = current
+                .as_ref()
+                .is_some_and(|s| token.time - s.start >= max_seconds);
+            if starts_word
+                && too_long
+                && let Some(mut s) = current.take()
+            {
+                s.end = token.time;
+                segments.push(s);
+            }
+            let segment = current.get_or_insert_with(|| Segment {
+                start: token.time,
+                end: token.time,
+                text: String::new(),
+            });
+            segment.text.push_str(&token.text);
+            if token.text.ends_with(['.', '?', '!'])
+                && let Some(s) = current.take()
+            {
+                segments.push(s);
+            }
+        }
+        segments.extend(current);
+        let mut ends: Vec<f32> = segments.iter().skip(1).map(|s| s.start).collect();
+        ends.push(self.duration);
+        for (segment, end) in segments.iter_mut().zip(ends) {
+            segment.end = end.max(segment.start);
+            segment.text = segment.text.trim().to_owned();
+        }
+        segments
+    }
+}
+
+/// Every intermediate result of a single-pass transcription, to compare against `NeMo`.
 pub struct Trace {
     /// The log-mel features.
     pub features: Features,
@@ -41,6 +114,7 @@ pub struct Model {
     prompt: Prompt,
     decoder: Decoder,
     device: Device,
+    max_segment_seconds: f32,
 }
 
 impl Model {
@@ -74,6 +148,7 @@ impl Model {
             prompt,
             decoder,
             device: device.clone(),
+            max_segment_seconds: DEFAULT_MAX_SEGMENT_SECONDS,
         })
     }
 
@@ -83,26 +158,46 @@ impl Model {
         &self.config
     }
 
+    /// Sets the longest audio encoded in one pass (see [`DEFAULT_MAX_SEGMENT_SECONDS`]).
+    pub fn set_max_segment_seconds(&mut self, seconds: f32) {
+        self.max_segment_seconds = seconds.max(1.0);
+    }
+
+    /// Seconds of audio per encoder frame.
+    fn seconds_per_frame(&self) -> f32 {
+        let samples = self.config.frontend.hop_length * self.config.encoder.subsampling_factor;
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = samples as f32 / self.config.sample_rate as f32;
+        seconds
+    }
+
     /// Transcribes `samples` (mono, at [`ModelConfig::sample_rate`], in [-1, 1]) spoken in
-    /// `language` (`de`, `en-US`, ... or `auto`).
+    /// `language` (`de`, `en-US`, ... or `auto`). Audio longer than the maximum segment is
+    /// split at quiet points and transcribed piece by piece.
     ///
     /// # Errors
     /// If the language is unknown, the audio too short, or a device error occurs.
     pub fn transcribe(&self, samples: &[f32], language: &str) -> Result<Transcript> {
         let prompt = self.config.prompt_index(language)?;
-        let features = self.frontend.compute(samples)?;
-        let encoded = self
-            .encoder
-            .forward(&self.features_tensor(&features)?, features.valid)?;
-        let prompted = self.prompt.forward(&encoded, prompt)?;
-        let tokens = self.decoder.greedy(&prompted)?;
-        Ok(Transcript {
-            text: self.decoder.detokenize(&tokens),
-            tokens,
-        })
+        let sample_rate = self.config.sample_rate;
+        #[allow(clippy::cast_precision_loss)]
+        let duration = samples.len() as f32 / sample_rate as f32;
+        let mut tokens = Vec::new();
+        for range in split_at_quiet_points(samples, sample_rate, self.max_segment_seconds) {
+            #[allow(clippy::cast_precision_loss)]
+            let offset = range.start as f32 / sample_rate as f32;
+            let segment = samples.get(range).unwrap_or_default();
+            let features = self.frontend.compute(segment)?;
+            let encoded = self
+                .encoder
+                .forward(&self.features_tensor(&features)?, features.valid)?;
+            let prompted = self.prompt.forward(&encoded, prompt)?;
+            tokens.extend(self.timed(&self.decoder.greedy(&prompted)?, offset));
+        }
+        Ok(self.assemble(tokens, duration))
     }
 
-    /// Like [`Model::transcribe`], keeping every intermediate result.
+    /// Transcribes `samples` in a single pass, keeping every intermediate result.
     ///
     /// # Errors
     /// Like [`Model::transcribe`].
@@ -113,16 +208,40 @@ impl Model {
             .encoder
             .trace(&self.features_tensor(&features)?, features.valid)?;
         let prompted = self.prompt.forward(&encoded, prompt)?;
-        let tokens = self.decoder.greedy(&prompted)?;
+        let tokens = self.timed(&self.decoder.greedy(&prompted)?, 0.0);
+        #[allow(clippy::cast_precision_loss)]
+        let duration = samples.len() as f32 / self.config.sample_rate as f32;
         Ok(Trace {
             features,
             encoder: encoder_trace,
             prompted,
-            transcript: Transcript {
-                text: self.decoder.detokenize(&tokens),
-                tokens,
-            },
+            transcript: self.assemble(tokens, duration),
         })
+    }
+
+    fn timed(&self, decoded: &[(u32, usize)], offset: f32) -> Vec<TimedToken> {
+        let per_frame = self.seconds_per_frame();
+        decoded
+            .iter()
+            .map(|&(id, frame)| {
+                #[allow(clippy::cast_precision_loss)]
+                let time = offset + frame as f32 * per_frame;
+                TimedToken {
+                    id,
+                    text: self.decoder.piece(id),
+                    time,
+                }
+            })
+            .collect()
+    }
+
+    fn assemble(&self, tokens: Vec<TimedToken>, duration: f32) -> Transcript {
+        let ids: Vec<u32> = tokens.iter().map(|t| t.id).collect();
+        Transcript {
+            text: self.decoder.detokenize(&ids),
+            tokens,
+            duration,
+        }
     }
 
     fn features_tensor(&self, features: &Features) -> Result<Tensor> {
@@ -132,4 +251,74 @@ impl Model {
             &self.device,
         )?)
     }
+}
+
+/// Splits audio longer than `max_seconds` at quiet points: each cut falls in the quietest
+/// 300 ms of the second half of the allowed span, so a cut rarely lands inside a word.
+/// A remainder shorter than half a second joins the segment before it.
+#[must_use]
+pub fn split_at_quiet_points(
+    samples: &[f32],
+    sample_rate: u32,
+    max_seconds: f32,
+) -> Vec<Range<usize>> {
+    let rate = sample_rate as usize;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let max = (max_seconds * sample_rate as f32) as usize;
+    if samples.len() <= max {
+        // One segment: all of it.
+        #[allow(clippy::single_range_in_vec_init)]
+        return vec![0..samples.len()];
+    }
+    // Mean square per 10 ms, then smoothed over 300 ms.
+    let hop = (rate / 100).max(1);
+    let energy: Vec<f32> = samples
+        .chunks(hop)
+        .map(|c| {
+            #[allow(clippy::cast_precision_loss)]
+            let n = c.len() as f32;
+            c.iter().map(|x| x * x).sum::<f32>() / n
+        })
+        .collect();
+    let window = 30;
+    let mut smoothed = vec![0.0f32; energy.len()];
+    let mut sum = 0.0f32;
+    for (i, &e) in energy.iter().enumerate() {
+        sum += e;
+        if i >= window {
+            sum -= energy.get(i - window).copied().unwrap_or(0.0);
+        }
+        if let Some(s) = smoothed.get_mut(i) {
+            *s = sum;
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while samples.len() - start > max {
+        let (lo, hi) = ((start + max / 2) / hop, (start + max) / hop);
+        let quietest = (lo..hi.min(smoothed.len()))
+            .min_by(|&a, &b| {
+                smoothed
+                    .get(a)
+                    .partial_cmp(&smoothed.get(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(hi);
+        // The smoothed value at i covers the 300 ms before it: cut in its middle.
+        let cut = (quietest.saturating_sub(window / 2) * hop).clamp(start + hop, start + max);
+        ranges.push(start..cut);
+        start = cut;
+    }
+    if samples.len() - start < rate / 2
+        && let Some(last) = ranges.last_mut()
+    {
+        last.end = samples.len();
+        return ranges;
+    }
+    ranges.push(start..samples.len());
+    ranges
 }

@@ -1,4 +1,4 @@
-//! Compares every intermediate result against NeMo's, from tensors that
+//! Compares every intermediate result against `NeMo`'s, from tensors that
 //! `scripts/nemo-reference.py` recorded.
 //!
 //! Needs `NEMOTRON_ASR_REFERENCE` (the script's output, one directory per language) and
@@ -40,17 +40,30 @@ fn references(dir: &Path) -> Result<Vec<Reference>> {
     files.sort();
     for json in files {
         let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json)?)?;
-        let tensors = candle_core::safetensors::load(json.with_extension("safetensors"), &Device::Cpu)?;
-        let tokens = meta["tokens"]
+        let tensors =
+            candle_core::safetensors::load(json.with_extension("safetensors"), &Device::Cpu)?;
+        let field = |name: &str| {
+            meta.get(name)
+                .with_context(|| format!("{}: no {name}", json.display()))
+        };
+        let tokens = field("tokens")?
             .as_array()
             .context("tokens")?
             .iter()
-            .map(|t| t.as_u64().and_then(|t| u32::try_from(t).ok()).context("token"))
+            .map(|t| {
+                t.as_u64()
+                    .and_then(|t| u32::try_from(t).ok())
+                    .context("token")
+            })
             .collect::<Result<_>>()?;
         out.push(Reference {
-            name: json.file_stem().and_then(|s| s.to_str()).context("name")?.to_owned(),
-            language: meta["lang"].as_str().context("lang")?.to_owned(),
-            text: meta["text"].as_str().context("text")?.to_owned(),
+            name: json
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .context("name")?
+                .to_owned(),
+            language: field("lang")?.as_str().context("lang")?.to_owned(),
+            text: field("text")?.as_str().context("text")?.to_owned(),
             tokens,
             tensors,
         });
@@ -74,7 +87,9 @@ fn relative_error(ours: &Tensor, reference: &Tensor) -> Result<f32> {
 }
 
 fn reference_tensor<'a>(r: &'a Reference, name: &str) -> Result<&'a Tensor> {
-    r.tensors.get(name).with_context(|| format!("{}: no {name}", r.name))
+    r.tensors
+        .get(name)
+        .with_context(|| format!("{}: no {name}", r.name))
 }
 
 /// Runs every reference through the model, checking the intermediate results against
@@ -92,10 +107,16 @@ fn check(model_dir: &Path, dtype: DType, tolerance: f32) -> Result<()> {
         let f = &trace.features;
         let features = Tensor::from_slice(&f.data, (f.n_mels, f.frames), &Device::Cpu)?;
         let mut errors = vec![
-            ("features", relative_error(&features, reference_tensor(&r, "features")?)?),
+            (
+                "features",
+                relative_error(&features, reference_tensor(&r, "features")?)?,
+            ),
             (
                 "subsampling",
-                relative_error(&trace.encoder.subsampled.squeeze(0)?, reference_tensor(&r, "pre_encode")?)?,
+                relative_error(
+                    &trace.encoder.subsampled.squeeze(0)?,
+                    reference_tensor(&r, "pre_encode")?,
+                )?,
             ),
         ];
         for (i, layer) in trace.encoder.layers.iter().enumerate() {
@@ -103,15 +124,22 @@ fn check(model_dir: &Path, dtype: DType, tolerance: f32) -> Result<()> {
             errors.push(("layer", relative_error(&layer.squeeze(0)?, reference)?));
         }
         let prompted = trace.prompted.squeeze(0)?.t()?;
-        errors.push(("prompted", relative_error(&prompted, reference_tensor(&r, "encoded")?)?));
+        errors.push((
+            "prompted",
+            relative_error(&prompted, reference_tensor(&r, "encoded")?)?,
+        ));
         let worst = errors.iter().map(|(_, e)| *e).fold(0.0, f32::max);
-        eprintln!("{}: worst relative error {worst:.2e}, text {:?}", r.name, trace.transcript.text);
+        eprintln!(
+            "{}: worst relative error {worst:.2e}, text {:?}",
+            r.name, trace.transcript.text
+        );
         for (what, error) in &errors {
             if *error > tolerance {
                 failures.push(format!("{}: {what} differs by {error:.2e}", r.name));
             }
         }
-        if trace.transcript.tokens != r.tokens || trace.transcript.text != r.text {
+        let tokens: Vec<u32> = trace.transcript.tokens.iter().map(|t| t.id).collect();
+        if tokens != r.tokens || trace.transcript.text != r.text {
             failures.push(format!(
                 "{}: decoded {:?}, NeMo decoded {:?}",
                 r.name, trace.transcript.text, r.text

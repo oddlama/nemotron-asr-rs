@@ -42,6 +42,9 @@ enum Command {
         /// Run on the CPU even if a GPU is available.
         #[arg(long)]
         cpu: bool,
+        /// Longest audio encoded in one pass, in seconds; longer audio is split at quiet points.
+        #[arg(long, default_value_t = nemotron_asr::model::DEFAULT_MAX_SEGMENT_SECONDS)]
+        max_segment: f32,
         /// The WAV files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -81,6 +84,7 @@ fn main() -> Result<()> {
             language,
             dtype,
             cpu,
+            max_segment,
             files,
         } => {
             let device = if cpu {
@@ -88,8 +92,9 @@ fn main() -> Result<()> {
             } else {
                 Device::cuda_if_available(0)?
             };
-            let model = Model::load(&model, &device, dtype.into())
+            let mut model = Model::load(&model, &device, dtype.into())
                 .with_context(|| format!("loading {}", model.display()))?;
+            model.set_max_segment_seconds(max_segment);
             for file in files {
                 let samples = read_wav(&file, model.config().sample_rate)?;
                 let start = Instant::now();

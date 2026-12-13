@@ -172,11 +172,12 @@ impl Decoder {
 
     /// Greedy RNN-T decoding of the prompted encoder output (`[1, frames, d_model]`):
     /// per frame, emit tokens until the joint network predicts blank or
-    /// `max_symbols_per_step` were emitted.
+    /// `max_symbols_per_step` were emitted. Returns each token with the encoder frame it
+    /// was emitted at.
     ///
     /// # Errors
     /// On a shape or device error.
-    pub fn greedy(&self, encoded: &Tensor) -> Result<Vec<u32>> {
+    pub fn greedy(&self, encoded: &Tensor) -> Result<Vec<(u32, usize)>> {
         let device = encoded.device();
         let blank = self.config.blank();
         let frames = self.joint_encoder.forward(&encoded.squeeze(0)?)?;
@@ -193,7 +194,7 @@ impl Decoder {
                 if token as usize == blank {
                     break;
                 }
-                tokens.push(token);
+                tokens.push((token, t));
                 let embedded = self.embedding.narrow(0, token as usize, 1)?;
                 (g, state) = self.step(&embedded, Some(&state))?;
                 prediction = self.joint_prediction.forward(&g)?;
@@ -202,15 +203,21 @@ impl Decoder {
         Ok(tokens)
     }
 
-    /// Joins the tokens' pieces into text: `SentencePiece` marks a word start with `▁`.
+    /// A token's text: its `SentencePiece` piece, with the word-start mark `▁` as a space.
+    /// Empty for ids outside the vocabulary.
+    #[must_use]
+    pub fn piece(&self, token: u32) -> String {
+        self.config
+            .vocabulary
+            .get(token as usize)
+            .map(|p| p.replace('\u{2581}', " "))
+            .unwrap_or_default()
+    }
+
+    /// Joins the tokens' pieces into text.
     #[must_use]
     pub fn detokenize(&self, tokens: &[u32]) -> String {
-        let mut text = String::new();
-        for &t in tokens {
-            if let Some(piece) = self.config.vocabulary.get(t as usize) {
-                text.push_str(&piece.replace('\u{2581}', " "));
-            }
-        }
+        let text: String = tokens.iter().map(|&t| self.piece(t)).collect();
         text.trim_start().to_owned()
     }
 }
