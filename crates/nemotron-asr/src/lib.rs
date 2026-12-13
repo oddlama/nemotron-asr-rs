@@ -6,6 +6,7 @@
 //!
 //! [Nemotron-Labs-Unified-ASR-0.6b]: https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b
 
+pub mod audio;
 pub mod config;
 pub mod convert;
 pub mod decoder;

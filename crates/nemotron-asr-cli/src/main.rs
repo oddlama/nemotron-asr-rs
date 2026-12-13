@@ -1,10 +1,10 @@
 //! Command line for nemotron-asr: convert NVIDIA's `.nemo` checkpoint into a model
 //! directory, and transcribe audio files with it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use candle_core::{DType, Device};
 use clap::{Parser, Subcommand, ValueEnum};
 use nemotron_asr::Model;
@@ -28,7 +28,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Precision::F16)]
         dtype: Precision,
     },
-    /// Transcribe 16 kHz mono WAV files.
+    /// Transcribe audio files (WAV, FLAC, MP3, AAC/M4A, Vorbis, Opus, ...).
     Transcribe {
         /// The converted model directory.
         #[arg(long)]
@@ -45,7 +45,7 @@ enum Command {
         /// Longest audio encoded in one pass, in seconds; longer audio is split at quiet points.
         #[arg(long, default_value_t = nemotron_asr::model::DEFAULT_MAX_SEGMENT_SECONDS)]
         max_segment: f32,
-        /// The WAV files.
+        /// The audio files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -96,7 +96,12 @@ fn main() -> Result<()> {
                 .with_context(|| format!("loading {}", model.display()))?;
             model.set_max_segment_seconds(max_segment);
             for file in files {
-                let samples = read_wav(&file, model.config().sample_rate)?;
+                let bytes =
+                    std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+                let extension = file.extension().and_then(|e| e.to_str());
+                let samples =
+                    nemotron_asr::audio::decode(bytes, extension, model.config().sample_rate)
+                        .with_context(|| format!("decoding {}", file.display()))?;
                 let start = Instant::now();
                 let transcript = model
                     .transcribe(&samples, &language)
@@ -107,36 +112,4 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Reads a mono WAV file at `sample_rate`, as samples in [-1, 1].
-fn read_wav(path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
-    let mut reader =
-        hound::WavReader::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let spec = reader.spec();
-    if spec.channels != 1 || spec.sample_rate != sample_rate {
-        bail!(
-            "{}: {} channels at {} Hz, expected mono at {sample_rate} Hz",
-            path.display(),
-            spec.channels,
-            spec.sample_rate
-        );
-    }
-    let samples = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?,
-        hound::SampleFormat::Int => {
-            let scale = 2f32.powi(i32::from(spec.bits_per_sample) - 1);
-            reader
-                .samples::<i32>()
-                .map(|s| {
-                    s.map(|s| {
-                        #[allow(clippy::cast_precision_loss)]
-                        let s = s as f32;
-                        s / scale
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        }
-    };
-    Ok(samples)
 }
