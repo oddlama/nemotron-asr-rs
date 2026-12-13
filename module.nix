@@ -37,6 +37,12 @@ let
     (toString cfg.maxSegmentSeconds)
     "--max-upload-mib"
     (toString cfg.maxUploadMiB)
+    "--stream-latency"
+    cfg.streaming.latency
+    "--max-streams"
+    (toString cfg.streaming.maxStreams)
+    "--final-pass"
+    cfg.streaming.finalPass
   ]
   ++ lib.optionals cfg.wyoming.enable [
     "--wyoming"
@@ -161,6 +167,39 @@ in
       type = types.ints.positive;
       default = 256;
       description = "Largest accepted upload.";
+    };
+
+    streaming = {
+      latency = mkOption {
+        type = types.str;
+        default = "low";
+        example = "5.6,0.56,0.56";
+        description = ''
+          Latency of streaming (Wyoming, the Realtime API) unless a client asks for another
+          with `delay`: `minimal` (0.16 s), `low` (0.56 s), `medium` (1.12 s), `high` (2.08 s),
+          or `LEFT,CHUNK,RIGHT` context in seconds, multiples of 0.08. Lower latency costs
+          accuracy and a step on the device per chunk.
+        '';
+      };
+
+      maxStreams = mkOption {
+        type = types.ints.positive;
+        default = 16;
+        description = "Most streams (Wyoming transcriptions, Realtime items) at once.";
+      };
+
+      finalPass = mkOption {
+        type = types.enum [
+          "offline"
+          "streaming"
+        ];
+        default = "offline";
+        description = ''
+          Where the final transcript of streamed audio comes from: `offline` transcribes each
+          utterance again with full context, which is more accurate than any streaming
+          latency, for one more pass over it; `streaming` keeps the streamed text.
+        '';
+      };
     };
 
     extraArgs = mkOption {
