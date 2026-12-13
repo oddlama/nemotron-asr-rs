@@ -1,0 +1,31 @@
+[package]
+name = "nemotron-asr-server"
+description = "OpenAI-compatible and Wyoming speech-to-text server for Nemotron-Labs-Unified-ASR"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+cuda = ["nemotron-asr/cuda"]
+
+[dependencies]
+nemotron-asr.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+candle-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
