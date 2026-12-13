@@ -249,6 +249,8 @@ struct Item {
     tokens: Vec<TimedToken>,
     /// Whether `speech_started` was sent.
     speaking: bool,
+    /// Whether the client was told that no stream was free; it's retried with more audio.
+    refused: bool,
 }
 
 /// An event to send, before it gets its id.
@@ -607,7 +609,10 @@ impl Session {
                         self.item.live = Some(live);
                     }
                     Err(e) => {
-                        out.push(self.error("server_busy", &format!("{e:#}"), None, None));
+                        if !self.item.refused {
+                            self.item.refused = true;
+                            out.push(self.error("server_busy", &format!("{e:#}"), None, None));
+                        }
                         return out;
                     }
                 }
@@ -821,6 +826,7 @@ impl Item {
             levels: Levels::new(16_000),
             tokens: Vec::new(),
             speaking: false,
+            refused: false,
         }
     }
 

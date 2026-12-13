@@ -183,7 +183,7 @@ in
       };
 
       maxStreams = mkOption {
-        type = types.ints.positive;
+        type = types.ints.between 1 65535;
         default = 16;
         description = "Most streams (Wyoming transcriptions, Realtime items) at once.";
       };

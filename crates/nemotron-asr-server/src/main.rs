@@ -48,8 +48,8 @@ struct Args {
     #[arg(long, default_value = "low")]
     stream_latency: StreamConfig,
     /// Most streams (Wyoming transcriptions, Realtime items) at once.
-    #[arg(long, default_value_t = 16)]
-    max_streams: usize,
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..))]
+    max_streams: u16,
     /// Where the final transcript of streamed audio comes from.
     #[arg(long, value_enum, default_value_t = FinalPass::Offline)]
     final_pass: FinalPass,
@@ -105,7 +105,7 @@ async fn main() -> Result<()> {
             default_language: args.language,
             model_id: args.model_id,
             stream: args.stream_latency,
-            max_streams: args.max_streams,
+            max_streams: args.max_streams.into(),
             final_pass: args.final_pass,
         },
     );
